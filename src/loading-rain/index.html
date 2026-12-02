@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#09090d">
+  <meta name="description" content="打开即播放的 ASCII 数字雨。">
+  <title>数字雨 · ASCII Motion</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      background: #09090d;
+    }
+    body { margin: 0; }
+    #playback {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      padding: 0;
+      border: 0;
+      background: transparent;
+      cursor: pointer;
+    }
+    #playback:focus-visible { outline: 2px solid #fff; outline-offset: -4px; }
+    canvas { display: block; width: 100%; height: 100%; }
+  </style>
+</head>
+<body>
+  <main>
+    <button type="button" id="playback" aria-label="暂停数字雨">
+      <canvas aria-hidden="true"></canvas>
+    </button>
+  </main>
+  <script type="module" src="./rain.js?v=2"></script>
+</body>
+</html>
