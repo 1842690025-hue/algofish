@@ -4,6 +4,7 @@ import { createGeneratedOpinionAvatarId, generatedOpinionAvatarImageUrl, isGener
 import { TOPICS } from './topics.js?v=10';
 
 const AVATAR_OPTION_COUNT = 8;
+const AVATAR_LOAD_TIMEOUT_MS = 10000;
 const avatarFiles = new Set(AVATAR_FILES);
 const avatarImages = new Map();
 const savedOpinions = new Map();
@@ -155,7 +156,7 @@ function laneLabel(lane) {
   return Number(lane) === 1 ? '红线' : '蓝线';
 }
 
-export function createVisitorOpinions({ onSaved = () => {} } = {}) {
+export function createVisitorOpinions({ onSaved = () => {}, onOpenChange = () => {} } = {}) {
   const dialog = element('dialog', 'opinion-compose');
   dialog.setAttribute('aria-labelledby', 'opinion-compose-title');
   const form = element('form', 'opinion-form');
@@ -194,6 +195,7 @@ export function createVisitorOpinions({ onSaved = () => {} } = {}) {
   const choices = element('div', 'opinion-avatar-options');
   const preview = element('img', 'opinion-avatar-preview');
   preview.alt = '已选头像预览';
+  preview.decoding = 'async';
   preview.hidden = true;
   const previewWrap = element('div', 'opinion-avatar-placeholder');
   previewWrap.append(preview);
@@ -220,23 +222,103 @@ export function createVisitorOpinions({ onSaved = () => {} } = {}) {
   let candidates = [];
   let nextAvatarIndex = 0;
   const rejectedAvatars = new Set();
+  const preparedAvatars = new Map();
+  let validatedAvatars = new Set();
+  let optionRadios = [];
+  let openVersion = 0;
+  let previewVersion = 0;
   let saving = false;
 
   function updateAvatarControls() {
-    refresh.disabled = Boolean(avatarFetch);
-    submit.disabled = saving || Boolean(avatarFetch) || !chosen;
+    refresh.disabled = saving || Boolean(avatarFetch);
+    submit.disabled = saving || !chosen || !validatedAvatars.has(chosen);
+    optionRadios.forEach(radio => {
+      radio.checked = radio.value === chosen;
+      radio.disabled = saving || !validatedAvatars.has(radio.value);
+    });
+  }
+
+  function prepareAvatar(file) {
+    if (!preparedAvatars.has(file)) {
+      const image = element('img');
+      image.alt = '';
+      image.decoding = 'async';
+      const entry = { image, url: avatarUrl(file), ready: false };
+      const loaded = new Promise((resolve, reject) => {
+        image.onload = resolve;
+        image.onerror = () => reject(new Error('Avatar image unavailable'));
+      });
+      image.src = entry.url;
+      // The original image is decoded before its radio becomes available.
+      entry.promise = loaded.then(() => image.decode?.()).then(() => {
+        entry.ready = true;
+        image.onload = image.onerror = null;
+        return entry;
+      });
+      entry.promise.catch(() => {
+        if (preparedAvatars.get(file) === entry) preparedAvatars.delete(file);
+      });
+      preparedAvatars.set(file, entry);
+    }
+    return preparedAvatars.get(file);
+  }
+
+  function prunePreparedAvatars() {
+    const retained = new Set([...candidates, chosen]);
+    for (const file of preparedAvatars.keys()) {
+      if (!retained.has(file)) preparedAvatars.delete(file);
+    }
+  }
+
+  function waitForAvatars(promise, signal) {
+    return new Promise((resolve, reject) => {
+      const abort = () => reject(signal.reason ?? new Error('Avatar loading cancelled'));
+      if (signal.aborted) { abort(); return; }
+      signal.addEventListener('abort', abort, { once: true });
+      promise.then(value => {
+        signal.removeEventListener('abort', abort);
+        resolve(value);
+      }, error => {
+        signal.removeEventListener('abort', abort);
+        reject(error);
+      });
+    });
+  }
+
+  function cancelAvatarLoad() {
+    const controller = avatarFetch;
+    avatarFetch = null;
+    controller?.abort();
+    choices.setAttribute('aria-busy', 'false');
+    if (controller) avatarStatus.textContent = '';
   }
 
   function selectAvatar(file) {
     chosen = file;
-    preview.hidden = !chosen;
-    if (chosen) preview.src = avatarUrl(chosen);
-    else preview.removeAttribute('src');
+    const version = ++previewVersion;
+    const display = entry => {
+      if (version !== previewVersion || chosen !== file) return;
+      preview.src = entry.url;
+      preview.hidden = false;
+    };
+    if (file) {
+      const entry = prepareAvatar(file);
+      if (entry.ready) display(entry);
+      else {
+        preview.hidden = true;
+        preview.removeAttribute('src');
+        void entry.promise.then(display).catch(() => {});
+      }
+    } else {
+      preview.hidden = true;
+      preview.removeAttribute('src');
+    }
     updateAvatarControls();
   }
 
   function showAvatarOptions(options) {
     choices.replaceChildren();
+    optionRadios = [];
     options.forEach((file, index) => {
       const option = element('label', 'opinion-avatar-option');
       const radio = element('input');
@@ -247,46 +329,61 @@ export function createVisitorOpinions({ onSaved = () => {} } = {}) {
       radio.checked = file === chosen;
       radio.setAttribute('aria-label', `头像 ${index + 1}`);
       radio.addEventListener('change', () => selectAvatar(file));
-      const image = element('img');
-      image.alt = '';
-      image.decoding = 'async';
-      image.src = avatarUrl(file);
+      const { image } = prepareAvatar(file);
       option.append(radio, image);
       choices.append(option);
+      optionRadios.push(radio);
     });
+    updateAvatarControls();
   }
 
   async function loadAvatarOptions() {
-    avatarFetch?.abort();
+    if (!dialog.open || saving) return;
+    cancelAvatarLoad();
     const controller = new AbortController();
     avatarFetch = controller;
+    const version = openVersion;
+    const isCurrent = () => avatarFetch === controller && openVersion === version && dialog.open;
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, AVATAR_LOAD_TIMEOUT_MS);
     const { topicId, lane, opinionRound } = player;
     const query = new URLSearchParams({ topicId, lane });
     choices.setAttribute('aria-busy', 'true');
-    showAvatarOptions([]);
     avatarStatus.textContent = '正在加载可用头像…';
     updateAvatarControls();
     try {
-      const { usedAvatars } = await request(`/api/opinions/avatars?${query}`, { signal: controller.signal });
-      if (avatarFetch !== controller || !dialog.open) return;
+      const { usedAvatars } = await waitForAvatars(
+        request(`/api/opinions/avatars?${query}`, { signal: controller.signal }), controller.signal);
+      if (!isCurrent()) return;
       if (!Array.isArray(usedAvatars)) throw new Error('Invalid avatar availability');
       const used = new Set([...usedAvatars, ...rejectedAvatars]);
       const wasTaken = chosen !== ownAvatar && used.has(chosen);
+      validatedAvatars = new Set([...validatedAvatars].filter(file => file === ownAvatar || !used.has(file)));
       if (wasTaken) selectAvatar('');
-      candidates = freshAvatars(chosen, ownAvatar, candidates, used,
+      updateAvatarControls();
+      const options = freshAvatars(chosen, ownAvatar, candidates, used,
         () => createGeneratedOpinionAvatarId(opinionRound.id, nextAvatarIndex++));
+      await waitForAvatars(Promise.all(options.map(file => prepareAvatar(file).promise)), controller.signal);
+      if (!isCurrent()) return;
+      // A selection made while the next batch decodes must remain selected.
+      candidates = [...new Set([chosen, ownAvatar, ...options].filter(Boolean))].slice(0, AVATAR_OPTION_COUNT);
+      validatedAvatars = new Set(candidates);
       showAvatarOptions(candidates);
-      avatarStatus.textContent = wasTaken ? '此前选择的头像刚被他人使用，请重新选择。' : '';
+      avatarStatus.textContent = wasTaken && !chosen ? '此前选择的头像刚被他人使用，请重新选择。' : '';
     } catch {
-      if (controller.signal.aborted || avatarFetch !== controller || !dialog.open) return;
-      selectAvatar(ownAvatar);
-      candidates = ownAvatar ? [ownAvatar] : [];
-      showAvatarOptions(candidates);
-      avatarStatus.textContent = '暂时无法读取可用头像，可点击「换一批」重试。';
+      if (!isCurrent() || (controller.signal.aborted && !timedOut)) return;
+      avatarStatus.textContent = timedOut
+        ? '头像加载超时，可点击「换一批」重试。'
+        : '暂时无法读取可用头像，可点击「换一批」重试。';
     } finally {
+      clearTimeout(timeout);
       if (avatarFetch === controller) {
         avatarFetch = null;
         choices.setAttribute('aria-busy', 'false');
+        prunePreparedAvatars();
         updateAvatarControls();
       }
     }
@@ -303,7 +400,13 @@ export function createVisitorOpinions({ onSaved = () => {} } = {}) {
   }
 
   close.addEventListener('click', () => dialog.close());
-  dialog.addEventListener('close', () => { if (!dialog.open) avatarFetch?.abort(); });
+  dialog.addEventListener('close', () => {
+    if (dialog.open) return;
+    cancelAvatarLoad();
+    previewVersion++;
+    prunePreparedAvatars();
+    onOpenChange(false);
+  });
   dialog.addEventListener('cancel', event => { if (saving) event.preventDefault(); });
   dialog.addEventListener('keydown', event => event.stopPropagation());
   refresh.addEventListener('click', () => { void loadAvatarOptions(); });
@@ -312,7 +415,9 @@ export function createVisitorOpinions({ onSaved = () => {} } = {}) {
 
   form.addEventListener('submit', async event => {
     event.preventDefault();
-    if (!player || saving || avatarFetch || !chosen) return;
+    if (!dialog.open || !player || saving || !chosen || !validatedAvatars.has(chosen)) return;
+    cancelAvatarLoad();
+    prunePreparedAvatars();
     const { topicId, lane, opinionRound } = player;
     const avatar = chosen;
     saving = true;
@@ -343,6 +448,7 @@ export function createVisitorOpinions({ onSaved = () => {} } = {}) {
       if (error.status === 409 && error.code === 'avatar_taken') {
         avatarTaken = true;
         rejectedAvatars.add(avatar);
+        validatedAvatars.delete(avatar);
         selectAvatar('');
         feedback.textContent = '这个头像刚被他人选用，请重新选择后发布。';
       } else {
@@ -359,8 +465,11 @@ export function createVisitorOpinions({ onSaved = () => {} } = {}) {
   });
 
   return {
+    get isOpen() { return dialog.open; },
     open(currentPlayer) {
-      if (!currentPlayer?.opinionRound || dialog.open) return;
+      if (!currentPlayer?.opinionRound || dialog.open || saving) return;
+      cancelAvatarLoad();
+      openVersion++;
       if (player?.opinionRound.id !== currentPlayer.opinionRound.id) nextAvatarIndex = 0;
       player = currentPlayer;
       const saved = savedOpinions.get(player.opinionRound.id);
@@ -374,10 +483,26 @@ export function createVisitorOpinions({ onSaved = () => {} } = {}) {
       updateCount();
       feedback.textContent = '发布后，其他观众可以看到你的观点。';
       candidates = [];
+      validatedAvatars.clear();
+      showAvatarOptions([]);
       rejectedAvatars.clear();
       ownAvatar = saved?.avatar ?? '';
       selectAvatar(ownAvatar);
+      prunePreparedAvatars();
       dialog.showModal();
+      onOpenChange(true);
+      if (ownAvatar) {
+        const avatar = ownAvatar, version = openVersion;
+        // A saved opinion already establishes ownership of its original avatar.
+        void prepareAvatar(avatar).promise.then(() => {
+          if (!dialog.open || openVersion !== version || ownAvatar !== avatar || rejectedAvatars.has(avatar)) return;
+          validatedAvatars.add(avatar);
+          if (!candidates.includes(avatar)) {
+            candidates = [avatar, ...candidates].slice(0, AVATAR_OPTION_COUNT);
+            showAvatarOptions(candidates);
+          } else updateAvatarControls();
+        }).catch(() => {});
+      }
       void loadAvatarOptions();
     },
   };

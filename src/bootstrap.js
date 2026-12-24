@@ -170,7 +170,7 @@ async function runExperience(showTopics) {
     }
     if (worldModule) worldModule.resetWorld(player);
     else {
-      worldModule = await import('./main.js?v=35');
+      worldModule = await import('./main.js?v=36');
       worldModule.init({ player, audio });
     }
     if (opening) await opening;
