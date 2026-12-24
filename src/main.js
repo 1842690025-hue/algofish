@@ -2,19 +2,20 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { createFish, stanceFishOptions } from './fish.js?v=10';
 import { AsciiFishLayer } from './ascii-fish-layer.js?v=12';
-import { createWordNetwork } from './word-network.js?v=12';
+import { createWordNetwork } from './word-network.js?v=13';
 import { canvasPixelRatio } from './canvas-resolution.js';
 import { TOPICS, topicForPage } from './topics.js?v=10';
 import { communities } from './data.js';
 import { commentForAvatar } from './stance-comments.js?v=13';
-import { CellReveal } from './cell-reveal.js?v=7';
+import { CellReveal } from './cell-reveal.js?v=8';
 import { createWorldFrameBudget } from './world-frame-budget.js';
-import { assignedAvatarFiles, assignedPortraitCount, canRevealPortrait, hasAssignedPortrait, portraitForIdentity } from './avatar-portraits.js?v=4';
+import { assignedAvatarFiles, assignedPortraitCount, canRevealPortrait, hasAssignedPortrait, portraitForIdentity } from './avatar-portraits.js?v=5';
+import { setBuiltInAvatarSource } from './avatar-assets.js';
 import { createFishRoute } from './fish-roaming.js';
 import { createFlockMotion, createPopulationMotion } from './fish-flocking.js?v=2';
 import { PopulationFishLayer } from './population-fish-layer.js?v=1';
 import { createPlayerFishMotion } from './player-fish.js?v=1';
-import { createShoalOpinionFeed, createVisitorOpinions, opinionAvatar } from './visitor-opinions.js?v=4';
+import { createShoalOpinionFeed, createVisitorOpinions, opinionAvatar } from './visitor-opinions.js?v=5';
 import { hasRegisteredVisitorFish, onVisitorFishCounts, refreshVisitorFish, registerVisitorFish } from './visitor-fish.js?v=1';
 
 const $ = id => document.getElementById(id);
@@ -56,7 +57,8 @@ const pagePositions = [[-36, 20, -11], [36, 12, -18], [1, -28, -15]];
 const waterColors = ['#4b9dff', '#ff665e'];
 const BASE_FISH_SIZE = .038;
 const FISH_ZOOM_SECONDS = .8;
-const SCATTER_BACKDROP_INTERVAL = 1 / 24;
+const SCATTER_BACKDROP_INTERVAL = 1 / 12;
+const COMPOSER_BACKDROP_INTERVAL = 1 / 24;
 const BUILT_IN_PORTRAITS_PER_SHOAL = 20;
 const FLOCK_SIZE = 12;
 const VISITOR_REFRESH_MS = 25000;
@@ -413,7 +415,11 @@ function attachPlayerOpinion(owner, opinion) {
     $('interface').prepend(marker);
     owner.marker = marker;
   }
-  owner.marker.firstElementChild.src = portrait.src;
+  const image = owner.marker.firstElementChild;
+  if (!setBuiltInAvatarSource(image, opinion.avatar)) {
+    image.onerror = null;
+    image.src = portrait.src;
+  }
 }
 
 function positionPlayerOpinion() {
@@ -947,9 +953,23 @@ function animate() {
   requestAnimationFrame(animate);
   if (document.hidden || !$('word-game').hidden) { clock.getDelta(); worldFrameBudget.reset(); return; }
   const elapsed = clock.getDelta(), delta = Math.min(elapsed, .04), time = clock.elapsedTime;
+  // The camera is locked in the character cloud. Give the short scatter and
+  // portrait expansion exclusive use of a frame, rather than rendering the
+  // entire world behind them. Do not accumulate a large catch-up step.
+  if (cellReveal?.transitioning) {
+    worldFrameBudget.reset();
+    cellReveal.update(elapsed);
+    state.frame++;
+    return;
+  }
   const worldDelta = worldFrameBudget.advance(elapsed, delta,
-    opinionComposerOpen || cellReveal ? SCATTER_BACKDROP_INTERVAL : 0);
+    cellReveal ? SCATTER_BACKDROP_INTERVAL : opinionComposerOpen ? COMPOSER_BACKDROP_INTERVAL : 0);
   const paintWorld = worldDelta !== null;
+  if (cellReveal && !paintWorld) {
+    cellReveal.update(elapsed);
+    state.frame++;
+    return;
+  }
   const zoomingFish = state.reveal?.phase === 'zoom';
   if (zoomingFish) state.reveal.age += elapsed;
   if (keys.size || travel) {
@@ -1017,7 +1037,7 @@ function animate() {
       p.userData.setOpacity?.(p.userData.fade);
     });
   });
-  updatePlayerFish(delta);
+  updatePlayerFish(cellReveal ? worldDelta : delta);
   if (state.shoal) {
     const { school, actor, center, frameDistance } = state.shoal;
     shoalCenter(school, actor, shoalShift);

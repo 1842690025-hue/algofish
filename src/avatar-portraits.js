@@ -1,4 +1,5 @@
 import { AVATAR_FILES } from './avatar-manifest.js';
+import { setBuiltInAvatarSource } from './avatar-assets.js?v=1';
 
 const decks = new Map();
 const images = new Map();
@@ -19,7 +20,7 @@ function imageFor(file) {
   if (!images.has(file)) {
     const image = new Image();
     image.decoding = 'async';
-    image.src = new URL(`./avatars/${file}`, import.meta.url).href;
+    setBuiltInAvatarSource(image, file);
     images.set(file, image);
   }
   return images.get(file);

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createVisitorOpinions } from '../src/visitor-opinions.js';
+import { AVATAR_FILES } from '../src/avatar-manifest.js';
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
 const deferred = () => {
@@ -14,7 +15,7 @@ const player = () => ({ topicId: 'test-topic', lane: 0,
 
 function harness(t, callbacks = {}) {
   const requests = [], images = [], loads = [], decodes = [];
-  const mode = { holdLoad: false, holdDecode: false };
+  const mode = { holdLoad: false, holdDecode: false, failThumbnails: false };
   class Element {
     constructor(tag) {
       this.tagName = tag.toUpperCase(); this.children = []; this.listeners = new Map();
@@ -47,6 +48,9 @@ function harness(t, callbacks = {}) {
     set src(value) {
       this._src = value;
       if (this.tagName !== 'IMG') return;
+      if (mode.failThumbnails && value.includes('/avatars/thumbs/')) {
+        queueMicrotask(() => this.onerror?.({ type: 'error' })); return;
+      }
       const loaded = () => this.onload?.();
       if (mode.holdLoad) loads.push(loaded); else queueMicrotask(loaded);
     }
@@ -92,7 +96,7 @@ function harness(t, callbacks = {}) {
   return { editor, body, requests, images, mode, loads, decodes, radios, choose, respond, ready, ...controls };
 }
 
-test('candidates become selectable only after original images load and decode; selecting performs no request', async t => {
+test('candidates become selectable only after thumbnails load and decode; selecting performs no request', async t => {
   const changes = [];
   const h = harness(t, { onOpenChange: open => changes.push(open) });
   assert.deepEqual(changes, []);
@@ -113,7 +117,7 @@ test('candidates become selectable only after original images load and decode; s
   const decodeCount = h.images.reduce((sum, image) => sum + (image.decodeCount ?? 0), 0);
   await h.choose(h.radios()[2]);
   assert.equal(h.preview.decoding, 'async');
-  assert.ok(h.preview.src.endsWith(`/avatars/${h.radios()[2].value}`));
+  assert.ok(h.preview.src.endsWith(`/avatars/thumbs/${h.radios()[2].value.replace(/\.[^.]+$/, '.jpg')}`));
   assert.equal(h.preview.hidden, false);
   assert.equal(h.images.length, imageCount);
   assert.equal(h.images.reduce((sum, image) => sum + (image.decodeCount ?? 0), 0), decodeCount);
@@ -138,7 +142,7 @@ test('refresh retains working controls and preserves a selection made while new 
   h.decodes.splice(0).forEach(pending => pending.resolve()); await settle();
   assert.equal(h.radios().length, 8);
   assert.equal(h.radios().find(radio => radio.checked)?.value, selection.value);
-  assert.ok(h.preview.src.endsWith(`/avatars/${selection.value}`));
+  assert.ok(h.preview.src.endsWith(`/avatars/thumbs/${selection.value.replace(/\.[^.]+$/, '.jpg')}`));
   assert.equal(h.submit.disabled, false);
 });
 
@@ -282,4 +286,27 @@ test('a saved opinion can retain its own avatar when availability fails after re
     await h.respond(h.requests[3], { opinion: { ...opinion, text: '修改后的观点' } }); await nextSubmit;
     assert.equal(h.editor.isOpen, false);
   });
+});
+
+test('unavailable thumbnails fall back to originals before enabling selection and preview', async t => {
+  const h = harness(t); h.mode.failThumbnails = true; await h.ready();
+  for (const option of h.choices.children) {
+    assert.ok(option.children[1].src.endsWith(`/avatars/${option.children[0].value}`));
+  }
+  await h.choose(h.radios()[0]);
+  assert.ok(h.preview.src.endsWith(`/avatars/${h.radios()[0].value}`));
+  assert.equal(h.submit.disabled, false);
+});
+
+test('generated visitor avatars still use their SVG when built-in avatars are taken', async t => {
+  const h = harness(t); h.editor.open(player());
+  await h.respond(h.requests[0], { usedAvatars: AVATAR_FILES });
+  assert.equal(h.radios().length, 8);
+  for (const option of h.choices.children) {
+    assert.match(option.children[0].value, /^generated-/);
+    assert.match(option.children[1].src, /^data:image\/svg\+xml/);
+  }
+  await h.choose(h.radios()[0]);
+  assert.match(h.preview.src, /^data:image\/svg\+xml/);
+  assert.equal(h.submit.disabled, false);
 });

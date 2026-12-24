@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { CellReveal, REVEAL_DURATION } from '../src/cell-reveal.js';
+import { cellMaterial } from '../src/person-pattern.js';
 
 function mockCanvas() {
   const calls = [];
   const listeners = new Map();
   const context = Object.fromEntries(['setTransform', 'clearRect', 'fillRect', 'fillText', 'drawImage', 'strokeRect']
-    .map(name => [name, (...args) => calls.push({ name, args })]));
+    .map(name => [name, (...args) => calls.push({ name, args, fillStyle: context.fillStyle })]));
   return {
     width: 0, height: 0, style: {}, calls, listeners, context,
     setAttribute() {},
@@ -17,7 +18,7 @@ function mockCanvas() {
   };
 }
 
-function setup(options = {}, { reducedMotion = false, sourceCount = 1 } = {}) {
+function setup(options = {}, { reducedMotion = false, sourceCount = 1, settle = true } = {}) {
   const canvases = [], attached = [];
   globalThis.window = { innerWidth: 1200, innerHeight: 800, devicePixelRatio: 2 };
   globalThis.document = {
@@ -35,7 +36,7 @@ function setup(options = {}, { reducedMotion = false, sourceCount = 1 } = {}) {
     sources: Array.from({ length: sourceCount }, (_, i) => ({ x: 500 + i % 30, y: 300 + Math.floor(i / 30), w: 8, h: 12 })),
   });
   start();
-  if (!reducedMotion) layer.update(REVEAL_DURATION);
+  if (!reducedMotion && settle) layer.update(REVEAL_DURATION);
   return { layer, canvases, attached, start };
 }
 
@@ -43,64 +44,106 @@ const image = () => ({ complete: true, naturalWidth: 1000, naturalHeight: 800 })
 const calls = (canvas, name) => canvas.calls.filter(call => call.name === name);
 const lastImage = layer => calls(layer.portraitCanvas, 'drawImage').at(-1).args;
 
-test('keeps all source cells, original canvas resolution and the 20 fps shimmer cadence', () => {
+test('keeps all source cells, character resolution and 20 fps shimmer without per-frame font rendering', () => {
   const { layer } = setup();
   assert.equal(layer.particles.length, 932);
   assert.equal(layer.hits.length, 932);
   assert.equal(layer.canvas.width, 2400);
   assert.equal(layer.canvas.height, 1600);
-  assert.equal(layer.portraitCanvas.width, layer.canvas.width);
-  assert.equal(layer.portraitCanvas.height, layer.canvas.height);
+  assert.equal(layer.portraitCanvas.width, 1500);
+  assert.equal(layer.portraitCanvas.height, 1000);
   assert.equal(layer.portraitCanvas.style.pointerEvents, 'none');
-  const before = calls(layer.canvas, 'fillText').length;
+  const before = calls(layer.canvas, 'fillRect').length;
+  assert.equal(calls(layer.canvas, 'fillText').length, 0);
+  assert.equal(calls(layer.glyphAtlas.canvas, 'fillText').length, 81);
   layer.update(.02);
-  assert.equal(calls(layer.canvas, 'fillText').length, before);
+  assert.equal(calls(layer.canvas, 'fillRect').length, before);
   layer.update(.031);
-  assert.equal(calls(layer.canvas, 'fillText').length - before, 932);
+  assert.equal(calls(layer.canvas, 'fillRect').length - before, 932);
+  assert.equal(calls(layer.canvas, 'fillText').length, 0);
+  assert.equal(calls(layer.glyphAtlas.canvas, 'fillText').length, 81);
   layer.dispose();
 
   const larger = setup({}, { reducedMotion: true, sourceCount: 1000 }).layer;
   assert.equal(larger.particles.length, 1000);
-  assert.equal(calls(larger.canvas, 'fillText').length, 1000);
+  assert.equal(calls(larger.canvas, 'fillRect').length, 1000);
+  assert.equal(calls(larger.canvas, 'fillText').length, 0);
   larger.dispose();
 });
 
-test('preserves portrait crop, position and 0.22 second expansion before caching at display DPR', () => {
+test('scatter reuses its glyph atlas instead of generating thousands of text rasters', () => {
+  const { layer, canvases } = setup({}, { settle: false, sourceCount: 1000 });
+  assert.equal(layer.transitioning, true);
+  for (let frame = 0; frame < 50; frame++) layer.update(1 / 60);
+  assert.equal(layer.ready, true);
+  assert.equal(layer.transitioning, false);
+  assert.equal(layer.particles.length, 1000);
+  assert.equal(canvases.reduce((count, canvas) => count + calls(canvas, 'fillText').length, 0), 81);
+  assert.equal(calls(layer.canvas, 'fillText').length, 0);
+  assert.equal(layer.hits.length, 1000);
+  layer.dispose();
+  assert.equal(layer.transitioning, false);
+});
+
+test('atlas rendering preserves every cell material glyph, ink, background and center', () => {
+  const { layer } = setup();
+  layer.update(2.37);
+  layer.canvas.calls.length = 0;
+  layer.draw();
+  const atlas = layer.glyphAtlas;
+  const sprites = calls(layer.canvas, 'drawImage');
+  const backgrounds = calls(layer.canvas, 'fillRect');
+  const atlasGlyphs = calls(atlas.canvas, 'fillText');
+  assert.equal(sprites.length, 932);
+  for (let i = 0; i < layer.particles.length; i++) {
+    const material = cellMaterial(layer.particles[i].material, layer._clock);
+    const args = sprites[i].args, box = layer.settledBoxes[i];
+    const glyph = atlasGlyphs[args[2] / atlas.cellSize * 9 + args[1] / atlas.cellSize];
+    assert.equal(glyph.args[0], material.glyph);
+    assert.equal(glyph.fillStyle, material.color);
+    assert.equal(backgrounds[i].fillStyle, material.background);
+    assert.ok(Math.abs(args[5] + args[7] / 2 - box.x) < 1e-10);
+    assert.ok(Math.abs(args[6] + args[8] / 2 - (box.y + box.h * .045)) < 1e-10);
+  }
+  layer.dispose();
+});
+
+test('uses one small original-image crop for every frame of the 0.22 second expansion', () => {
   const portrait = image();
   const { layer } = setup({ portraitForCell: () => portrait });
   const box = layer.settledBoxes[0];
   layer.revealPortrait(0);
   let args = lastImage(layer);
-  assert.deepEqual(args.slice(0, 5), [portrait, 100, 0, 800, 800]);
-  assert.equal(args[7], Math.max(box.w, box.h));
-  assert.equal(args[5] + args[7] / 2, box.x);
-  assert.equal(args[6] + args[8] / 2, box.y);
-
-  layer.update(.11);
-  args = lastImage(layer);
-  assert.equal(args[0], portrait);
-  const halfSize = (Math.max(box.w, box.h) + 40) / 2;
-  assert.ok(Math.abs(args[7] - halfSize) < 1e-10);
-  layer.update(.11);
-  args = lastImage(layer);
   const cached = args[0];
   assert.notEqual(cached, portrait);
-  assert.ok(cached.width >= 80 && cached.width <= 81);
-  assert.ok(cached.height >= 80 && cached.height <= 81);
-  const raster = calls(cached, 'drawImage')[0].args;
-  assert.deepEqual(raster.slice(0, 5), [portrait, 100, 0, 800, 800]);
-  assert.deepEqual(raster.slice(7), [80, 80]);
+  assert.equal(cached.width, 50);
+  assert.equal(cached.height, 50);
+  assert.deepEqual(calls(cached, 'drawImage')[0].args, [portrait, 100, 0, 800, 800, 0, 0, 50, 50]);
+  assert.equal(args[3], Math.max(box.w, box.h));
+  assert.equal(args[1] + args[3] / 2, box.x);
+  assert.equal(args[2] + args[4] / 2, box.y);
+  assert.equal(layer.transitioning, true);
+
+  layer.update(.11);
+  args = lastImage(layer);
+  assert.equal(args[0], cached);
+  const halfSize = (Math.max(box.w, box.h) + 40) / 2;
+  assert.ok(Math.abs(args[3] - halfSize) < 1e-10);
+  layer.update(.11);
+  args = lastImage(layer);
+  assert.equal(args[0], cached);
+  assert.equal(layer.transitioning, false);
   assert.equal(cached.context.imageSmoothingQuality, 'high');
-  assert.equal(args.length, 3, 'final cache is blitted 1:1 without another resize');
-  assert.equal(args[1] + raster[5], (box.x - 20) * 2);
-  assert.equal(args[2] + raster[6], (box.y - 20) * 2);
+  assert.deepEqual(args.slice(1), [box.x - 20, box.y - 20, 40, 40]);
+  assert.equal(layer.revealed.get(0).portrait, portrait, 'original image remains available');
 
   const avatarPaints = calls(layer.portraitCanvas, 'drawImage').length;
-  const characterPaints = calls(layer.canvas, 'fillText').length;
+  const characterPaints = calls(layer.canvas, 'fillRect').length;
   for (let i = 0; i < 10; i++) layer.update(.06);
   assert.equal(calls(layer.portraitCanvas, 'drawImage').length, avatarPaints);
   assert.equal(calls(cached, 'drawImage').length, 1);
-  assert.equal(calls(layer.canvas, 'fillText').length - characterPaints, 10 * 931);
+  assert.equal(calls(layer.canvas, 'fillRect').length - characterPaints, 10 * 931);
+  assert.equal(calls(layer.canvas, 'fillText').length, 0);
   layer.dispose();
 });
 
@@ -134,6 +177,7 @@ test('waiting or failed images retain their cells and activate only once after d
   assert.equal(layer.canvas.calls.length, basePaints);
   assert.equal(layer.hits.length, 932);
   assert.equal(layer.portraitHits.length, 0);
+  assert.equal(layer.transitioning, false, 'image waiting must not freeze the background');
   portrait.naturalWidth = portrait.naturalHeight = 256;
   layer.update(.01);
   assert.equal(notified, 1);
@@ -156,29 +200,29 @@ test('portraits win overlapping hit tests in their original drawing order', () =
   layer.dispose();
 });
 
-test('resize retains source sharpness and regenerates caches for their new position and DPR', () => {
+test('resize keeps full character DPR while reusing the 50 px avatar preview at bounded overlay DPR', () => {
   const portrait = image();
   const { layer } = setup({ portraitForCell: () => portrait }, { reducedMotion: true });
   layer.revealPortrait(0);
   const entry = layer.revealed.get(0), firstCache = entry.cache;
+  const firstGlyphAtlas = layer.glyphAtlas.canvas;
   layer.resize(1200, 800, 2);
   assert.equal(entry.cache, firstCache);
+  assert.equal(firstGlyphAtlas.width, 0);
+  assert.notEqual(layer.glyphAtlas.canvas, firstGlyphAtlas);
   layer.resize(900, 700, 2);
-  assert.notEqual(entry.cache, firstCache);
-  assert.equal(firstCache.width, 0);
-  const movedCache = entry.cache;
+  assert.equal(entry.cache, firstCache);
   layer.resize(900, 700, 3);
   assert.equal(layer.canvas.width, 2700);
   assert.equal(layer.canvas.height, 2100);
-  assert.equal(layer.portraitCanvas.width, 2700);
-  assert.equal(layer.portraitCanvas.height, 2100);
-  assert.equal(movedCache.width, 0);
-  assert.ok(entry.cache.width >= 120 && entry.cache.width <= 121);
+  assert.equal(layer.portraitCanvas.width, 1125);
+  assert.equal(layer.portraitCanvas.height, 875);
+  assert.equal(entry.cache, firstCache);
+  assert.equal(entry.cache.width, 50);
+  assert.equal(calls(entry.cache, 'drawImage').length, 1);
   assert.equal(calls(entry.cache, 'drawImage')[0].args[0], portrait);
   const box = layer.settledBoxes[0];
-  const args = lastImage(layer), raster = calls(entry.cache, 'drawImage')[0].args;
-  assert.equal(args[1] + raster[5], (box.x - 20) * 3);
-  assert.equal(args[2] + raster[6], (box.y - 20) * 3);
+  assert.deepEqual(lastImage(layer).slice(1), [box.x - 20, box.y - 20, 40, 40]);
   layer.dispose();
 });
 
@@ -186,11 +230,13 @@ test('dispose releases both layers, bitmap caches, hit targets and event handler
   const { layer, attached } = setup({ portraitForCell: image }, { reducedMotion: true });
   layer.revealPortrait(0);
   const cache = layer.revealed.get(0).cache;
+  const glyphCache = layer.glyphAtlas.canvas;
   assert.equal(attached.length, 2);
   layer.dispose();
   layer.dispose();
   assert.ok(attached.every(canvas => canvas.removed && !canvas.width && !canvas.height));
   assert.equal(cache.width, 0);
+  assert.equal(glyphCache.width, 0);
   assert.equal(layer.canvas.listeners.size, 0);
   assert.equal(layer.revealed.size, 0);
   assert.equal(layer.portraitHits.length, 0);
