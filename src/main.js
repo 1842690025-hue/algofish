@@ -7,13 +7,14 @@ import { canvasPixelRatio } from './canvas-resolution.js';
 import { TOPICS, topicForPage } from './topics.js?v=10';
 import { communities } from './data.js';
 import { commentForAvatar } from './stance-comments.js?v=13';
-import { CellReveal } from './cell-reveal.js?v=6';
+import { CellReveal } from './cell-reveal.js?v=7';
+import { createWorldFrameBudget } from './world-frame-budget.js';
 import { assignedAvatarFiles, assignedPortraitCount, canRevealPortrait, hasAssignedPortrait, portraitForIdentity } from './avatar-portraits.js?v=4';
 import { createFishRoute } from './fish-roaming.js';
 import { createFlockMotion, createPopulationMotion } from './fish-flocking.js?v=2';
 import { PopulationFishLayer } from './population-fish-layer.js?v=1';
 import { createPlayerFishMotion } from './player-fish.js?v=1';
-import { createShoalOpinionFeed, createVisitorOpinions, opinionAvatar } from './visitor-opinions.js?v=3';
+import { createShoalOpinionFeed, createVisitorOpinions, opinionAvatar } from './visitor-opinions.js?v=4';
 import { hasRegisteredVisitorFish, onVisitorFishCounts, refreshVisitorFish, registerVisitorFish } from './visitor-fish.js?v=1';
 
 const $ = id => document.getElementById(id);
@@ -28,7 +29,8 @@ const orbitPointers = new Set();
 const visitorHistory = new Map();
 let renderer, scene, camera, controls, relationshipLayer, starField, fishLayer, populationLayer, wordNetwork, cellReveal, hoverId = '', travel = 0;
 let playerFish, interactionAudio;
-let lastWorldPaint = -Infinity;
+let opinionComposerOpen = false;
+const worldFrameBudget = createWorldFrameBudget();
 let pointerBranch = null, focusedBranch = null, highlightedBranch = null;
 let branchCount = 0;
 let nextAutoOrbitAt = 0, orbitPhase = 0;
@@ -820,6 +822,10 @@ function bindUI() {
   let publishingFish;
   if (uploadButton) {
     const editor = createVisitorOpinions({
+      onOpenChange(open) {
+        opinionComposerOpen = open;
+        if (open) { keys.clear(); travel = 0; }
+      },
       onSaved(opinion) {
         attachPlayerOpinion(publishingFish, opinion);
         if (publishingFish === playerFish) uploadButton.textContent = '修改观点';
@@ -939,8 +945,11 @@ function resize() {
 
 function animate() {
   requestAnimationFrame(animate);
-  if (document.hidden || !$('word-game').hidden) { clock.getDelta(); return; }
+  if (document.hidden || !$('word-game').hidden) { clock.getDelta(); worldFrameBudget.reset(); return; }
   const elapsed = clock.getDelta(), delta = Math.min(elapsed, .04), time = clock.elapsedTime;
+  const worldDelta = worldFrameBudget.advance(elapsed, delta,
+    opinionComposerOpen || cellReveal ? SCATTER_BACKDROP_INTERVAL : 0);
+  const paintWorld = worldDelta !== null;
   const zoomingFish = state.reveal?.phase === 'zoom';
   if (zoomingFish) state.reveal.age += elapsed;
   if (keys.size || travel) {
@@ -961,12 +970,12 @@ function animate() {
     }
   }
   const ownActor = hasRegisteredVisitorFish(playerFish?.profile) ? playerFish.populationActor : null;
-  schools.forEach(s => {
+  if (paintWorld) schools.forEach(s => {
     s.root.position.y = positions[s.index][1] + (reducedMotion ? 0 : Math.sin(time * .17 + s.index) * .7);
     const inside = state.community === s.index && state.mode !== 'world';
     s.members.forEach(m => {
       const selected = state.mode === 'person' && inside && state.member === m.index;
-      m.dissolve = THREE.MathUtils.damp(m.dissolve, 0, 5, delta);
+      m.dissolve = THREE.MathUtils.damp(m.dissolve, 0, 5, worldDelta);
       m.fish.userData.setDissolve(m.dissolve);
       if (inside && state.member === m.index && zoomingFish) {
         const p = reducedMotion ? 1 : Math.min(state.reveal.age / FISH_ZOOM_SECONDS, 1);
@@ -977,15 +986,15 @@ function animate() {
         : state.page ? (m.pageIndex === state.page.userData.pageIndex && inside ? .98 : .1) : inside ? .98 : .82;
       m.fish.userData.setOpacity(opacity);
       if (!selected) {
-        if (!reducedMotion) m.routeTime += delta;
+        if (!reducedMotion) m.routeTime += worldDelta;
         m.route(m.routeTime, m.motion); m.route(m.routeTime + .05, m.ahead);
         m.fish.position.copy(m.motion);
         if (!reducedMotion) {
           const heading = Math.atan2(m.ahead.y - m.motion.y, m.ahead.x - m.motion.x);
           const turn = Math.atan2(Math.sin(heading - m.fish.rotation.z), Math.cos(heading - m.fish.rotation.z));
-          m.fish.rotation.z += turn * (1 - Math.exp(-delta * 3.5));
+          m.fish.rotation.z += turn * (1 - Math.exp(-worldDelta * 3.5));
         }
-        m.flockMotion.update(m.fish.position, m.fish.rotation.z, m.routeTime, reducedMotion ? 0 : delta);
+        m.flockMotion.update(m.fish.position, m.fish.rotation.z, m.routeTime, reducedMotion ? 0 : worldDelta);
       }
       m.population.opacity = selected ? 0 : opacity;
       if (!selected && (m.visitorsHere || m.population.motion.positions.length)) {
@@ -997,14 +1006,14 @@ function animate() {
         if (!selected) {
           fish.position.copy(m.flockMotion.positions[k]);
           const turn = Math.atan2(Math.sin(m.flockMotion.headings[k] - fish.rotation.z), Math.cos(m.flockMotion.headings[k] - fish.rotation.z));
-          if (!reducedMotion) fish.rotation.z += turn * (1 - Math.exp(-delta * 4));
+          if (!reducedMotion) fish.rotation.z += turn * (1 - Math.exp(-worldDelta * 4));
         }
       });
       m.hit.position.copy(m.fish.position);
     });
     s.pages.forEach(p => {
       const targetOpacity = state.page === p ? 1 : state.mode === 'person' ? .38 : inside ? .9 : .62;
-      p.userData.fade = THREE.MathUtils.damp(p.userData.fade, targetOpacity, 3, delta);
+      p.userData.fade = THREE.MathUtils.damp(p.userData.fade, targetOpacity, 3, worldDelta);
       p.userData.setOpacity?.(p.userData.fade);
     });
   });
@@ -1031,25 +1040,28 @@ function animate() {
     camera.position.lerpVectors(tw.from, tw.to, p); controls.target.lerpVectors(tw.fromTarget, tw.target, p);
     if (tw.elapsed >= tw.duration) state.tween = null;
   }
-  allFish.forEach(f => { if (f.visible) f.userData.update(reducedMotion ? 0 : time); });
+  if (paintWorld) allFish.forEach(f => { if (f.visible) f.userData.update(reducedMotion ? 0 : time); });
   updateAutoOrbit(delta);
   controls.update(delta);
-  webNodes.forEach(hit => hit.quaternion.copy(camera.quaternion));
-  scene.updateMatrixWorld(true); camera.updateMatrixWorld(true);
-  wordNetwork.userData.updateEndpoints?.();
-  wordNetwork.userData.setSwimTime(reducedMotion ? 0 : time);
+  if (paintWorld) {
+    webNodes.forEach(hit => hit.quaternion.copy(camera.quaternion));
+    scene.updateMatrixWorld(true); camera.updateMatrixWorld(true);
+    wordNetwork.userData.updateEndpoints?.();
+    wordNetwork.userData.setSwimTime(reducedMotion ? 0 : time);
+  }
   const previousReveal = cellReveal;
   if (zoomingFish && !state.tween) beginCellReveal(reducedMotion ? 0 : time);
-  if (!cellReveal || cellReveal !== previousReveal || time - lastWorldPaint >= SCATTER_BACKDROP_INTERVAL) {
+  if (paintWorld || cellReveal !== previousReveal) {
     renderer.render(scene, camera);
     fishLayer.render(reducedMotion ? 0 : time);
     populationLayer.render(populationEntries, reducedMotion ? 0 : time);
-    lastWorldPaint = time;
   }
   state.frame++;
   if (cellReveal === previousReveal) cellReveal?.update(elapsed);
-  positionBranchArrows();
-  positionPlayerOpinion();
+  if (paintWorld) {
+    positionBranchArrows();
+    positionPlayerOpinion();
+  }
 }
 
 export function resetWorld(player) {

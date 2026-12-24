@@ -3,6 +3,8 @@ import { canvasPixelRatio } from './canvas-resolution.js';
 
 export const REVEAL_DURATION = .78;
 const SETTLED_FRAME_INTERVAL = 1 / 20;
+const PORTRAIT_DURATION = .22;
+const PORTRAIT_SIZE = 40;
 const clamp = (value, lo, hi) => Math.max(lo, Math.min(hi, value));
 const ease = value => { const t = clamp(value, 0, 1); return t * t * (3 - 2 * t); };
 const FONT = 'ui-monospace, Menlo, monospace';
@@ -36,10 +38,24 @@ export class CellReveal {
     });
     document.body.append(this.canvas);
     this.ctx = this.canvas.getContext('2d', { alpha: true });
+    // Portraits stay above the animated cells without being repainted for each
+    // shimmer frame. Input still goes through the original canvas.
+    this.portraitCanvas = document.createElement('canvas');
+    this.portraitCanvas.className = 'cell-reveal-portraits';
+    this.portraitCanvas.setAttribute('aria-hidden', 'true');
+    Object.assign(this.portraitCanvas.style, {
+      position: 'fixed', inset: '0', width: '100%', height: '100%', zIndex: '2',
+      display: 'none', pointerEvents: 'none',
+    });
+    document.body.append(this.portraitCanvas);
+    this.portraitCtx = this.portraitCanvas.getContext('2d', { alpha: true });
     this.particles = [];
     this.revealed = new Map();
     this.pendingPortraits = new Set();
     this.hits = [];
+    this.portraitHits = [];
+    this.portraitsDirty = false;
+    this.portraitGeneration = 0;
     this._elapsed = 0; this._clock = 0; this.active = false; this.disposed = false;
     this.hoverKey = null; this.pressed = null;
     this.listeners = [];
@@ -64,7 +80,7 @@ export class CellReveal {
       const previous = this.revealed.get(hit.key);
       if (previous) {
         if (previous.loaded && portraitDimensions(previous.portrait)) this.onAvatar(hit.key, event);
-        else { this.activatePortrait(hit.key, previous); this.draw(); }
+        else if (this.activatePortrait(hit.key, previous)) this.draw();
       } else {
         this.revealPortrait(hit.key, event);
       }
@@ -87,13 +103,13 @@ export class CellReveal {
 
   revealPortrait(key, event) {
     if (this.pendingPortraits.has(key)) return;
+    const generation = this.portraitGeneration;
     const show = portrait => {
-      if (!portrait || this.disposed) return;
+      if (!portrait || this.disposed || generation !== this.portraitGeneration) return;
       const entry = { portrait, age: 0, loaded: false, notified: false };
       this.revealed.set(key, entry);
       this.onRevealStart(event);
-      this.activatePortrait(key, entry);
-      this.draw();
+      if (this.activatePortrait(key, entry)) this.draw();
     };
     const portrait = this.portraitForCell(key);
     if (typeof portrait?.then !== 'function') {
@@ -101,20 +117,24 @@ export class CellReveal {
       return;
     }
     this.pendingPortraits.add(key);
-    void portrait.then(show, () => {}).finally(() => this.pendingPortraits.delete(key));
+    void portrait.then(show, () => {}).finally(() => {
+      if (generation === this.portraitGeneration) this.pendingPortraits.delete(key);
+    });
   }
 
   setHoverKey(key) {
     if (key === this.hoverKey) return;
     const redraw = this.revealed.get(this.hoverKey)?.loaded || this.revealed.get(key)?.loaded;
     this.hoverKey = key;
-    if (redraw) this.draw();
+    if (redraw) this.drawPortraits();
   }
 
   activatePortrait(key, entry) {
-    if (entry.loaded || !portraitDimensions(entry.portrait)) return;
+    if (entry.loaded || !portraitDimensions(entry.portrait)) return false;
     entry.loaded = true; entry.age = 0;
+    this.portraitsDirty = true;
     if (!entry.notified) { entry.notified = true; this.onReveal(key); }
+    return true;
   }
 
   start({ snapshot, sources = [], sourceWidth, sourceHeight, dpr = 1, seed = 0, reducedMotion = false } = {}) {
@@ -174,12 +194,13 @@ export class CellReveal {
       particle.x = (particle.x - cloudCenterX) / cloudWidth * 0.84;
       particle.y = (particle.y - cloudCenterY) / cloudHeight * 1.05;
     }
-    this.revealed.clear(); this.hits = [];
+    this.clearPortraits(); this.hits = [];
     this.settledBoxes = null;
     this.hoverKey = null; this.pressed = null;
     this._clock = 0; this._elapsed = this.reducedMotion ? REVEAL_DURATION : 0;
     this.active = true;
     this.canvas.style.display = 'block'; this.canvas.style.pointerEvents = 'auto';
+    this.portraitCanvas.style.display = 'block';
     this.draw();
   }
 
@@ -191,14 +212,17 @@ export class CellReveal {
     this._elapsed = this.reducedMotion ? REVEAL_DURATION : Math.min(REVEAL_DURATION, this._elapsed + dt);
     let portraitLoaded = false;
     for (const [key, entry] of this.revealed) {
-      if (entry.loaded) entry.age += dt;
+      if (entry.loaded) {
+        if (!this.reducedMotion && entry.age < PORTRAIT_DURATION) this.portraitsDirty = true;
+        entry.age += dt;
+      }
       else {
         this.activatePortrait(key, entry);
         if (entry.loaded) portraitLoaded = true;
       }
     }
     if (!wasReady || portraitLoaded || (!this.reducedMotion && this._clock - this.lastPaint >= SETTLED_FRAME_INTERVAL)) {
-      this.draw();
+      this.draw({ portraits: this.portraitsDirty });
     }
   }
 
@@ -209,6 +233,8 @@ export class CellReveal {
     this.dpr = Math.max(0.5, Number(dpr) || 1);
     this.canvas.width = Math.round(this.width * this.dpr);
     this.canvas.height = Math.round(this.height * this.dpr);
+    this.portraitCanvas.width = this.canvas.width;
+    this.portraitCanvas.height = this.canvas.height;
     this.settledBoxes = null;
     if (this.active) this.draw();
   }
@@ -256,7 +282,7 @@ export class CellReveal {
     return { ...box, hit: this.hitBox(particle.key, box) };
   }
 
-  draw() {
+  draw({ portraits = true } = {}) {
     if (!this.active || this.disposed) return;
     const ctx = this.ctx;
     const ready = this.ready;
@@ -288,43 +314,99 @@ export class CellReveal {
       }
       if (material > 0) { ctx.globalAlpha = material; this.drawCell(particle, box); }
     }
-    // Revealed portraits are drawn last and win hit-testing over nearby tiles.
+    ctx.globalAlpha = 1;
+    if (portraits) this.drawPortraits();
+  }
+
+  cachedPortrait(entry, dimensions, avatar) {
+    const x = (avatar.x - avatar.w / 2) * this.dpr;
+    const y = (avatar.y - avatar.h / 2) * this.dpr;
+    if (entry.cache && entry.cacheDpr === this.dpr && entry.cacheLeft === x && entry.cacheTop === y) return entry.cache;
+    if (entry.cache) entry.cache.width = entry.cache.height = 0;
+    const canvas = document.createElement('canvas');
+    const left = Math.floor(x), top = Math.floor(y);
+    const size = PORTRAIT_SIZE * this.dpr;
+    // Include the original subpixel offset in the cached raster. Its later
+    // integer-pixel blit adds no second resampling or loss of sharpness.
+    canvas.width = Math.ceil(x + size) - left;
+    canvas.height = Math.ceil(y + size) - top;
+    const ctx = canvas.getContext('2d', { alpha: true });
+    const crop = Math.min(dimensions.width, dimensions.height);
+    ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(entry.portrait, (dimensions.width - crop) / 2, (dimensions.height - crop) / 2,
+      crop, crop, x - left, y - top, size, size);
+    entry.cache = canvas; entry.cacheDpr = this.dpr;
+    entry.cacheLeft = x; entry.cacheTop = y;
+    entry.cacheX = left; entry.cacheY = top;
+    return canvas;
+  }
+
+  drawPortraits() {
+    if (!this.active || this.disposed) return;
+    const ctx = this.portraitCtx;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, this.portraitCanvas.width, this.portraitCanvas.height);
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    this.portraitHits.length = 0;
+    this.portraitsDirty = false;
+    if (!this.ready || !this.settledBoxes) return;
+    // The separate layer preserves the original last-painted / first-hit order.
     for (const [key, entry] of this.revealed) {
       const dimensions = entry.loaded ? portraitDimensions(entry.portrait) : null;
       if (!dimensions) continue;
       const box = this.settledBoxes[key];
-      const expansion = this.reducedMotion ? 1 : ease(entry.age / 0.22);
-      const size = Math.max(box.w, box.h) + (40 - Math.max(box.w, box.h)) * expansion;
+      const expansion = this.reducedMotion ? 1 : ease(entry.age / PORTRAIT_DURATION);
+      const size = Math.max(box.w, box.h) + (PORTRAIT_SIZE - Math.max(box.w, box.h)) * expansion;
       const avatar = { x: box.x, y: box.y, w: size, h: size };
       ctx.globalAlpha = 1;
-      const crop = Math.min(dimensions.width, dimensions.height);
       ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(entry.portrait, (dimensions.width - crop) / 2, (dimensions.height - crop) / 2,
-        crop, crop, avatar.x - size / 2, avatar.y - size / 2, size, size);
+      if (expansion < 1) {
+        const crop = Math.min(dimensions.width, dimensions.height);
+        ctx.drawImage(entry.portrait, (dimensions.width - crop) / 2, (dimensions.height - crop) / 2,
+          crop, crop, avatar.x - size / 2, avatar.y - size / 2, size, size);
+      } else {
+        const cache = this.cachedPortrait(entry, dimensions, avatar);
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.drawImage(cache, entry.cacheX, entry.cacheY);
+        ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+      }
       if (this.hoverKey === key) {
         ctx.strokeStyle = '#f5f5f5'; ctx.lineWidth = 0.75;
         ctx.strokeRect(avatar.x - size / 2 - 1, avatar.y - size / 2 - 1, size + 2, size + 2);
       }
-      this.hits.push(this.hitBox(key, avatar));
+      this.portraitHits.push(this.hitBox(key, avatar));
     }
     ctx.globalAlpha = 1;
   }
 
   hitAt(x, y) {
-    for (let i = this.hits.length - 1; i >= 0; i--) {
-      const hit = this.hits[i];
-      if (x >= hit.x && x <= hit.x + hit.w && y >= hit.y && y <= hit.y + hit.h
-        && this.canRevealCell(hit.key)) return hit;
+    for (const hits of [this.portraitHits, this.hits]) {
+      for (let i = hits.length - 1; i >= 0; i--) {
+        const hit = hits[i];
+        if (x >= hit.x && x <= hit.x + hit.w && y >= hit.y && y <= hit.y + hit.h
+          && this.canRevealCell(hit.key)) return hit;
+      }
     }
     return null;
+  }
+
+  clearPortraits() {
+    for (const entry of this.revealed.values()) {
+      if (entry.cache) entry.cache.width = entry.cache.height = 0;
+    }
+    this.revealed.clear(); this.pendingPortraits.clear(); this.portraitHits.length = 0;
+    this.portraitGeneration++;
+    this.portraitsDirty = false;
   }
 
   dispose() {
     if (this.disposed) return;
     this.disposed = true; this.active = false;
     for (const [type, handler] of this.listeners) this.canvas.removeEventListener(type, handler);
-    this.listeners = []; this.canvas.remove();
-    this.particles = []; this.hits = []; this.revealed.clear(); this.snapshot = null; this.settledBoxes = null;
+    this.listeners = []; this.canvas.remove(); this.portraitCanvas.remove();
+    this.canvas.width = this.canvas.height = this.portraitCanvas.width = this.portraitCanvas.height = 0;
+    this.clearPortraits();
+    this.particles = []; this.hits = []; this.snapshot = null; this.settledBoxes = null;
   }
 }
 
