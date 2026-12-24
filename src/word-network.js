@@ -483,7 +483,10 @@ export function createWordNetwork({ topics = [], seed = 14291, maxTextureSize = 
         branchBaseBounds = branchMesh.geometry.boundingBox.clone();
         if (dynamicPaths.length) {
           for (const name of ['aCenter', 'aRight', 'aUp']) branchMesh.geometry.getAttribute(name).setUsage(THREE.DynamicDrawUsage);
-          for (const path of dynamicPaths) path.dirty = true;
+          for (const path of dynamicPaths) {
+            path.dirty = true;
+            path.translationOnly = true;
+          }
         }
       }
       for (const state of pages) {
@@ -511,7 +514,7 @@ export function createWordNetwork({ topics = [], seed = 14291, maxTextureSize = 
       const centers = geometry.getAttribute('aCenter'), rights = geometry.getAttribute('aRight'), ups = geometry.getAttribute('aUp');
       centers.clearUpdateRanges(); rights.clearUpdateRanges(); ups.clearUpdateRanges();
       networkInverse.copy(network.matrixWorld).invert();
-      let changed = false, maxDisplacement = 0;
+      let changed = false, basisChanged = false, maxDisplacement = 0;
       for (const path of dynamicPaths) {
         if (path.startAnchor) startTarget.copy(path.startOffset).applyMatrix4(path.startAnchor.matrixWorld).applyMatrix4(networkInverse);
         else startTarget.copy(path.startPoint);
@@ -522,8 +525,22 @@ export function createWordNetwork({ topics = [], seed = 14291, maxTextureSize = 
         maxDisplacement = Math.max(maxDisplacement, startDelta.length(), endDelta.length());
         if (!path.dirty && startDelta.distanceToSquared(path.lastStartDelta) < 1e-12 && endDelta.distanceToSquared(path.lastEndDelta) < 1e-12) continue;
         deltaDifference.subVectors(endDelta, startDelta);
+        // Endpoints on the same moving school normally share one translation.
+        // Their orientation stays intact; allow only transform roundoff here.
+        const translationOnly = deltaDifference.lengthSq() < 1e-20;
+        const updateBasis = !translationOnly || !path.translationOnly;
         for (let i = 0; i < path.count; i++) {
           const itemIndex = path.start + i, item = branchItems[itemIndex], t = path.progress[i];
+          if (translationOnly) {
+            centers.setXYZ(itemIndex, item.position[0] + startDelta.x,
+              item.position[1] + startDelta.y, item.position[2] + startDelta.z);
+            // Restore the original basis after a preceding endpoint deformation.
+            if (updateBasis) {
+              rights.setXYZ(itemIndex, ...item.right);
+              ups.setXYZ(itemIndex, ...item.up);
+            }
+            continue;
+          }
           const blend = t * t * (3 - 2 * t);
           movedCenter.fromArray(item.position).addScaledVector(startDelta, 1 - blend).addScaledVector(endDelta, blend);
           baseDirection.fromArray(item.right);
@@ -538,13 +555,18 @@ export function createWordNetwork({ topics = [], seed = 14291, maxTextureSize = 
         }
         const firstComponent = path.start * 3, componentCount = path.count * 3;
         centers.addUpdateRange(firstComponent, componentCount);
-        rights.addUpdateRange(firstComponent, componentCount);
-        ups.addUpdateRange(firstComponent, componentCount);
+        if (updateBasis) {
+          rights.addUpdateRange(firstComponent, componentCount);
+          ups.addUpdateRange(firstComponent, componentCount);
+          basisChanged = true;
+        }
+        path.translationOnly = translationOnly;
         path.lastStartDelta.copy(startDelta); path.lastEndDelta.copy(endDelta); path.dirty = false;
         changed = true;
       }
       if (changed) {
-        centers.needsUpdate = true; rights.needsUpdate = true; ups.needsUpdate = true;
+        centers.needsUpdate = true;
+        if (basisChanged) { rights.needsUpdate = true; ups.needsUpdate = true; }
         geometry.boundingBox.copy(branchBaseBounds).expandByScalar(maxDisplacement);
         geometry.boundingBox.getBoundingSphere(geometry.boundingSphere);
       }

@@ -5,6 +5,9 @@ export const REVEAL_DURATION = .78;
 const SETTLED_FRAME_INTERVAL = 1 / 20;
 const PORTRAIT_DURATION = .22;
 const PORTRAIT_SIZE = 40;
+const PORTRAIT_MAX_DPR = 1.25;
+const CELL_GLYPHS = ':;t%SX8#@';
+const CELL_COLORS = ['#e0892c', '#e03a32', '#b44ae0', '#33c8cc', '#3cb54a', '#3150e8', '#d9c14a', '#ffffff', '#15171d'];
 const clamp = (value, lo, hi) => Math.max(lo, Math.min(hi, value));
 const ease = value => { const t = clamp(value, 0, 1); return t * t * (3 - 2 * t); };
 const FONT = 'ui-monospace, Menlo, monospace';
@@ -56,6 +59,7 @@ export class CellReveal {
     this.portraitHits = [];
     this.portraitsDirty = false;
     this.portraitGeneration = 0;
+    this.glyphAtlas = null;
     this._elapsed = 0; this._clock = 0; this.active = false; this.disposed = false;
     this.hoverKey = null; this.pressed = null;
     this.listeners = [];
@@ -100,6 +104,14 @@ export class CellReveal {
 
   get elapsed() { return this._elapsed; }
   get ready() { return this.active && this._elapsed >= REVEAL_DURATION; }
+  get transitioning() {
+    if (!this.active || this.disposed || this.reducedMotion) return false;
+    if (!this.ready) return true;
+    for (const entry of this.revealed.values()) {
+      if (entry.loaded && entry.age < PORTRAIT_DURATION) return true;
+    }
+    return false;
+  }
 
   revealPortrait(key, event) {
     if (this.pendingPortraits.has(key)) return;
@@ -146,6 +158,8 @@ export class CellReveal {
     this.seed = Number(seed) || 0;
     this.reducedMotion = !!reducedMotion;
     const ordered = sources.map(source => ({ ...source })).sort((a, b) => a.y - b.y || a.x - b.x);
+    this.maxSourceCellHeight = ordered.reduce((height, source) => Math.max(height, source.h), 0);
+    this.clearGlyphAtlas();
     const count = Math.max(ordered.length, materialCells.length);
     const fallback = { x: this.sourceWidth / 2, y: this.sourceHeight / 2, w: 1, h: 1 };
     const fishBounds = ordered.reduce((bounds, source) => ({
@@ -231,10 +245,12 @@ export class CellReveal {
     this.width = Math.max(1, Number(width) || 1);
     this.height = Math.max(1, Number(height) || 1);
     this.dpr = Math.max(0.5, Number(dpr) || 1);
+    this.portraitDpr = Math.min(this.dpr, PORTRAIT_MAX_DPR);
     this.canvas.width = Math.round(this.width * this.dpr);
     this.canvas.height = Math.round(this.height * this.dpr);
-    this.portraitCanvas.width = this.canvas.width;
-    this.portraitCanvas.height = this.canvas.height;
+    this.portraitCanvas.width = Math.round(this.width * this.portraitDpr);
+    this.portraitCanvas.height = Math.round(this.height * this.portraitDpr);
+    this.clearGlyphAtlas();
     this.settledBoxes = null;
     if (this.active) this.draw();
   }
@@ -265,9 +281,38 @@ export class CellReveal {
     const gap = Math.max(0.5, box.w * 0.075);
     ctx.fillStyle = material.background;
     ctx.fillRect(box.x - box.w / 2 + gap / 2, box.y - box.h / 2 + gap / 2, Math.max(0.1, box.w - gap), Math.max(0.1, box.h - gap));
-    ctx.font = `600 ${box.h * 0.74}px ${FONT}`;
-    ctx.fillStyle = material.color;
-    ctx.fillText(material.glyph, box.x, box.y + box.h * 0.045);
+    const atlas = this.glyphAtlas ?? this.createGlyphAtlas();
+    const glyph = CELL_GLYPHS.indexOf(material.glyph), color = CELL_COLORS.indexOf(material.color);
+    // Rasterize the 81 glyph/ink combinations once instead of asking the font
+    // renderer to shape and rasterize every moving cell on every frame.
+    const size = atlas.cellSize * box.h * .74 / atlas.fontSize;
+    ctx.drawImage(atlas.canvas, glyph * atlas.cellSize, color * atlas.cellSize, atlas.cellSize, atlas.cellSize,
+      box.x - size / 2, box.y + box.h * .045 - size / 2, size, size);
+  }
+
+  createGlyphAtlas() {
+    const sourceHeight = (this.maxSourceCellHeight || 0) * this.height / (this.sourceHeight || this.height);
+    const settledHeight = Math.min(this.width, this.height) * .66 * PERSON_CELL_HEIGHT * 1.82;
+    const fontSize = Math.ceil(Math.max(64, Math.max(sourceHeight, settledHeight) * .74 * this.dpr));
+    const cellSize = Math.ceil(fontSize * 1.5);
+    const canvas = document.createElement('canvas');
+    canvas.width = CELL_GLYPHS.length * cellSize;
+    canvas.height = CELL_COLORS.length * cellSize;
+    const ctx = canvas.getContext('2d', { alpha: true });
+    ctx.font = `600 ${fontSize}px ${FONT}`;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    CELL_COLORS.forEach((color, row) => {
+      ctx.fillStyle = color;
+      for (let column = 0; column < CELL_GLYPHS.length; column++) {
+        ctx.fillText(CELL_GLYPHS[column], (column + .5) * cellSize, (row + .5) * cellSize);
+      }
+    });
+    return this.glyphAtlas = { canvas, fontSize, cellSize };
+  }
+
+  clearGlyphAtlas() {
+    if (this.glyphAtlas) this.glyphAtlas.canvas.width = this.glyphAtlas.canvas.height = 0;
+    this.glyphAtlas = null;
   }
 
   hitBox(key, { x, y, w, h }) {
@@ -318,26 +363,18 @@ export class CellReveal {
     if (portraits) this.drawPortraits();
   }
 
-  cachedPortrait(entry, dimensions, avatar) {
-    const x = (avatar.x - avatar.w / 2) * this.dpr;
-    const y = (avatar.y - avatar.h / 2) * this.dpr;
-    if (entry.cache && entry.cacheDpr === this.dpr && entry.cacheLeft === x && entry.cacheTop === y) return entry.cache;
-    if (entry.cache) entry.cache.width = entry.cache.height = 0;
+  cachedPortrait(entry, dimensions) {
+    if (entry.cache) return entry.cache;
     const canvas = document.createElement('canvas');
-    const left = Math.floor(x), top = Math.floor(y);
-    const size = PORTRAIT_SIZE * this.dpr;
-    // Include the original subpixel offset in the cached raster. Its later
-    // integer-pixel blit adds no second resampling or loss of sharpness.
-    canvas.width = Math.ceil(x + size) - left;
-    canvas.height = Math.ceil(y + size) - top;
+    // All expansion frames use this small preview. The original remains
+    // available to the comment view and is sampled only once for this reveal.
+    canvas.width = canvas.height = Math.ceil(PORTRAIT_SIZE * PORTRAIT_MAX_DPR);
     const ctx = canvas.getContext('2d', { alpha: true });
     const crop = Math.min(dimensions.width, dimensions.height);
     ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(entry.portrait, (dimensions.width - crop) / 2, (dimensions.height - crop) / 2,
-      crop, crop, x - left, y - top, size, size);
-    entry.cache = canvas; entry.cacheDpr = this.dpr;
-    entry.cacheLeft = x; entry.cacheTop = y;
-    entry.cacheX = left; entry.cacheY = top;
+      crop, crop, 0, 0, canvas.width, canvas.height);
+    entry.cache = canvas;
     return canvas;
   }
 
@@ -346,7 +383,7 @@ export class CellReveal {
     const ctx = this.portraitCtx;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, this.portraitCanvas.width, this.portraitCanvas.height);
-    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    ctx.setTransform(this.portraitDpr, 0, 0, this.portraitDpr, 0, 0);
     this.portraitHits.length = 0;
     this.portraitsDirty = false;
     if (!this.ready || !this.settledBoxes) return;
@@ -359,17 +396,8 @@ export class CellReveal {
       const size = Math.max(box.w, box.h) + (PORTRAIT_SIZE - Math.max(box.w, box.h)) * expansion;
       const avatar = { x: box.x, y: box.y, w: size, h: size };
       ctx.globalAlpha = 1;
-      ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
-      if (expansion < 1) {
-        const crop = Math.min(dimensions.width, dimensions.height);
-        ctx.drawImage(entry.portrait, (dimensions.width - crop) / 2, (dimensions.height - crop) / 2,
-          crop, crop, avatar.x - size / 2, avatar.y - size / 2, size, size);
-      } else {
-        const cache = this.cachedPortrait(entry, dimensions, avatar);
-        ctx.setTransform(1, 0, 0, 1, 0, 0);
-        ctx.drawImage(cache, entry.cacheX, entry.cacheY);
-        ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-      }
+      ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'low';
+      ctx.drawImage(this.cachedPortrait(entry, dimensions), avatar.x - size / 2, avatar.y - size / 2, size, size);
       if (this.hoverKey === key) {
         ctx.strokeStyle = '#f5f5f5'; ctx.lineWidth = 0.75;
         ctx.strokeRect(avatar.x - size / 2 - 1, avatar.y - size / 2 - 1, size + 2, size + 2);
@@ -406,6 +434,7 @@ export class CellReveal {
     this.listeners = []; this.canvas.remove(); this.portraitCanvas.remove();
     this.canvas.width = this.canvas.height = this.portraitCanvas.width = this.portraitCanvas.height = 0;
     this.clearPortraits();
+    this.clearGlyphAtlas();
     this.particles = []; this.hits = []; this.snapshot = null; this.settledBoxes = null;
   }
 }

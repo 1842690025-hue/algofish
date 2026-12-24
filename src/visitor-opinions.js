@@ -1,4 +1,5 @@
 import { AVATAR_FILES } from './avatar-manifest.js';
+import { builtInAvatarUrl, setBuiltInAvatarSource } from './avatar-assets.js?v=1';
 import { communityApiUrl } from './community-api.js';
 import { createGeneratedOpinionAvatarId, generatedOpinionAvatarImageUrl, isGeneratedOpinionAvatar } from './opinion-avatar-id.js?v=1';
 import { TOPICS } from './topics.js?v=10';
@@ -25,7 +26,7 @@ function button(text, className = 'opinion-button') {
 }
 
 function avatarUrl(file) {
-  if (avatarFiles.has(file)) return new URL(`./avatars/${file}`, import.meta.url).href;
+  if (avatarFiles.has(file)) return builtInAvatarUrl(file);
   return isGeneratedOpinionAvatar(file) ? generatedOpinionAvatarImageUrl(file) : null;
 }
 
@@ -36,7 +37,7 @@ export function opinionAvatar(opinion) {
     if (!url) return null;
     const image = new Image();
     image.decoding = 'async';
-    image.src = url;
+    if (!setBuiltInAvatarSource(image, file)) image.src = url;
     avatarImages.set(file, image);
   }
   return avatarImages.get(file);
@@ -244,13 +245,18 @@ export function createVisitorOpinions({ onSaved = () => {}, onOpenChange = () =>
       image.alt = '';
       image.decoding = 'async';
       const entry = { image, url: avatarUrl(file), ready: false };
+      let failed;
       const loaded = new Promise((resolve, reject) => {
         image.onload = resolve;
-        image.onerror = () => reject(new Error('Avatar image unavailable'));
+        failed = () => reject(new Error('Avatar image unavailable'));
+        image.onerror = failed;
       });
-      image.src = entry.url;
-      // The original image is decoded before its radio becomes available.
-      entry.promise = loaded.then(() => image.decode?.()).then(() => {
+      if (!setBuiltInAvatarSource(image, file, { onError: failed })) image.src = entry.url;
+      // The thumbnail is decoded before its radio becomes available.
+      entry.promise = loaded.then(() => {
+        entry.url = image.currentSrc || image.src;
+        return image.decode?.();
+      }).then(() => {
         entry.ready = true;
         image.onload = image.onerror = null;
         return entry;
@@ -517,7 +523,7 @@ function adminRow(opinion, { onRemoved, onDenied }) {
   if (portrait) {
     const image = element('img', 'opinion-admin-avatar');
     image.alt = '';
-    image.src = portrait.src;
+    if (!setBuiltInAvatarSource(image, opinion.avatar)) image.src = portrait.src;
     header.append(image);
   }
   const author = element('div', 'opinion-admin-author');
